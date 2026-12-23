@@ -85,6 +85,7 @@ async fn supervisor_exposes_gateway_snapshot_and_capability_children() {
     });
 
     let status: Value = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap()
