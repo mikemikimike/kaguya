@@ -1,10 +1,9 @@
 //! Hybrid Retriever — BM25 + optional vector search.
-//! LSP is stale; not included in active retrieval path.
 
 use std::sync::Arc;
 use tracing::debug;
 
-use crate::proto;
+use crate::capabilities::rag::RetrievedMemory;
 use crate::rag::embedder::{cosine_similarity, Embedder};
 use crate::rag::ranker::{self, RankedItem};
 use crate::rag::store::RagStore;
@@ -14,9 +13,10 @@ pub struct HybridRetriever {
     store: Arc<RagStore>,
     embedder: Option<Arc<Embedder>>,
     top_k: usize,
+    rrf_k: f64,
     /// Per-result content cap applied after RRF fusion. `None` = unlimited.
     /// The store always holds full content; this only governs what the
-    /// Talker sees per turn.
+    /// Talker sees per generation.
     max_chars_per_result: Option<usize>,
 }
 
@@ -25,17 +25,19 @@ impl HybridRetriever {
         store: Arc<RagStore>,
         embedder: Option<Arc<Embedder>>,
         top_k: usize,
+        rrf_k: f64,
         max_chars_per_result: Option<usize>,
     ) -> Self {
         Self {
             store,
             embedder,
             top_k,
+            rrf_k,
             max_chars_per_result,
         }
     }
 
-    pub async fn retrieve(&self, query: &str) -> Vec<proto::RetrievalResult> {
+    pub async fn retrieve(&self, query: &str) -> Vec<RetrievedMemory> {
         if query.is_empty() {
             return vec![];
         }
@@ -84,7 +86,7 @@ impl HybridRetriever {
             }
         }
 
-        let mut fused = ranker::reciprocal_rank_fusion(sources);
+        let mut fused = ranker::reciprocal_rank_fusion(sources, self.rrf_k);
         fused.truncate(self.top_k);
 
         // Apply per-result content cap, if configured. Done at output time

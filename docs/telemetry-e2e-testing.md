@@ -16,7 +16,8 @@ Gateway / Supervisor sandbox raw events
         -> GET /api/metrics/snapshot
 ```
 
-The proto `Telemetry` RPC is still a stub for later background context events.
+The proto `Telemetry` RPC describes a planned background-context subscription;
+there is no implementing Reasoner service.
 Do not use it as the Phase 1 telemetry acceptance test.
 
 ## What to verify
@@ -30,14 +31,21 @@ An end-to-end telemetry test should prove four things:
 4. The HTTP snapshot, SSE stream, and metrics snapshot expose the event and
    derived counters to clients.
 
-Useful correlation fields:
+Useful correlation fields (`snake_case`):
 
-- `conversation_id`
-- `request_id`
-- `tool`
-- `backend`
-- `handle`
-- `session`
+- `instance_id` / `session_id`: the configured pair in the HTTP telemetry envelope.
+- `input_id`: the triggering `user_input` record ID when applicable (`rag.retrieve.completed`).
+- `generation_id`: the Talker generation when applicable (`talker.dispatch.started` also records `trigger_ids` inside `fields`).
+- `request_id`: the tool call when applicable.
+- `task_id`: the delegated Reasoner task when applicable.
+- `allocation_id`: the sandbox allocation when applicable.
+- `tool`, `backend`, `handle`: operation-specific log/event fields.
+
+Gateway telemetry ingress requires its configured instance/session pair. Missing
+or mismatched ownership is rejected before event storage/aggregation. Supervisor's
+own process-resource events describe managed processes and need not identify a
+Talker generation. Numeric event IDs, `since` cursors, and `sample_id` counters
+remain separate from application identity.
 
 ## Raw telemetry API
 
@@ -68,10 +76,15 @@ Initial event kinds:
 
 ## Local smoke test
 
+Select an initialized local deployment first, following [the instance setup
+instructions](r1a-identity.md). Both terminals must use that same runtime file.
+The examples below use `config/kaguya.local.toml`.
+
 Start Supervisor:
 
 ```powershell
-cargo run --manifest-path supervisor/Cargo.toml
+$runtimeConfig = (Resolve-Path config/kaguya.local.toml).Path
+cargo run --manifest-path supervisor/Cargo.toml -- --runtime-config $runtimeConfig
 ```
 
 In another terminal, verify the log snapshot endpoint:
@@ -90,21 +103,34 @@ Then trigger a sandbox execution through the Supervisor control plane:
 
 ```powershell
 $base = "http://127.0.0.1:3001"
+$runtimeConfig = (Resolve-Path config/kaguya.local.toml).Path
+$deployment = cargo run --quiet --manifest-path supervisor/Cargo.toml -- `
+  show-config --runtime-config $runtimeConfig | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "Supervisor deployment validation failed" }
+$instanceId = $deployment.instance.instance_id
+$sessionId = $deployment.instance.default_session_id
+$acquireBody = @{
+  instance_id = $instanceId
+  session_id = $sessionId
+  allocation_id = [guid]::NewGuid().ToString()
+} | ConvertTo-Json -Compress
 $acquired = Invoke-RestMethod "$base/api/sandbox/acquire" `
-  -Method POST `
-  -ContentType "application/json" `
-  -Body '{"sessionId":"telemetry-smoke"}'
+  -Method POST -ContentType "application/json" -Body $acquireBody
+if (-not $acquired.handle) { throw $acquired.error }
 
 $body = @{
-  argsJson = '{"language":"python","code":"print(\"telemetry-smoke-ok\")"}'
+  instance_id = $instanceId
+  session_id = $sessionId
+  request_id = [guid]::NewGuid().ToString()
+  args_json = '{"language":"python","code":"print(\"telemetry-smoke-ok\")"}'
 } | ConvertTo-Json -Compress
+$executed = Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)/execute" `
+  -Method POST -ContentType "application/json" -Body $body
+$executed.content | ConvertFrom-Json
 
-Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)/execute" `
-  -Method POST `
-  -ContentType "application/json" `
-  -Body $body
-
-Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)" -Method DELETE
+$releaseBody = @{ instance_id = $instanceId; session_id = $sessionId } | ConvertTo-Json -Compress
+Invoke-RestMethod "$base/api/sandbox/$($acquired.handle)" `
+  -Method DELETE -ContentType "application/json" -Body $releaseBody
 ```
 
 Expected result:
@@ -116,8 +142,8 @@ Expected result:
 - `/api/metrics/snapshot` increments `sandbox.executions`;
 - after app processes are started, `/api/telemetry/events` includes
   `process.resource.sample` events for managed PIDs;
-- `/api/metrics/snapshot` exposes `process.lastTotalRssBytes`,
-  `process.lastTotalCpuPercent`, and process RSS peaks;
+- `/api/metrics/snapshot` exposes `process.last_total_rss_bytes`,
+  `process.last_total_cpu_percent`, and process RSS peaks;
 - log entries include a `level` field when the line contains a recognizable
   level token such as `INFO`, `WARN`, `WARNING`, `ERROR`, `DEBUG`, or `TRACE`.
 
@@ -153,7 +179,8 @@ For a running app, use Supervisor as the process owner so Gateway stdout/stderr
 is captured:
 
 ```powershell
-cargo run --manifest-path supervisor/Cargo.toml
+$runtimeConfig = (Resolve-Path config/kaguya.local.toml).Path
+cargo run --manifest-path supervisor/Cargo.toml -- --runtime-config $runtimeConfig
 ```
 
 Then inspect:
@@ -165,8 +192,11 @@ curl.exe -N http://127.0.0.1:3001/api/logs/stream
 ```
 
 When a `sandbox_exec` tool request is triggered by Gateway, the log stream
-should show the same `conversation_id` and `request_id` at Gateway dispatch and
-the matching `handle`/`backend` at sandbox execution.
+should show the same `request_id` at Gateway dispatch and
+the matching `handle`/`backend` at sandbox execution. Raw telemetry adds the
+configured `instance_id`/`session_id`, the execution's `request_id` and `allocation_id`,
+and (for generation/RAG events) `generation_id` where applicable. There is no
+separate conversation identity or duplicate session alias.
 
 The telemetry stream should also show:
 
@@ -178,6 +208,24 @@ talker.first_sentence
 sandbox.exec.completed
 process.resource.sample
 ```
+
+## Console generation correlation
+
+At WebSocket open, `session_init.data` supplies the scalar `instance_id` and
+`session_id`. `response_started` and
+`response_complete` identify `generation_id`. Sentence and emotion events also
+carry `data.generation_id`, projected from the outer `TalkerOutput.generation_id`
+after Gateway validates it against the originating Converse stream. Inner
+protobuf payloads do not repeat it. The Console associates those events with
+that generation, including delayed
+output, and does not append unknown/missing references to an unrelated response.
+
+For a manual Console check, inspect events carrying distinct `generation_id`
+values: Console associates sentence/emotion events with their originating
+generation and rejects unknown references, while Gateway drops late
+`TalkerOutput` events for superseded generations and targets `BargeIn` to the
+active generation. `/ws/debug` and generation snapshot inspection remain
+deferred.
 
 ## Automated checks
 

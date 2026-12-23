@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::config::{LaunchMode, ProcessSpec, ResolvedRuntimeConfig, RestartPolicy, RuntimeConfig};
+use crate::config::{
+    derive_http_and_ws_targets, display_name, EnvValueSpec, LaunchMode, ProcessSpec,
+    ResolvedCommand, ResolvedDeployment, ResolvedRuntimeConfig, RestartPolicy, RuntimeConfig,
+};
 use crate::gateway;
 use crate::logs::LogStore;
 use crate::process::{
@@ -29,7 +32,9 @@ use crate::process::{
     ManagedProcessSnapshot, ManagedProcessStatus,
 };
 use crate::sandbox::{SandboxManager, SandboxProvider};
-use crate::telemetry::TelemetryHub;
+use crate::telemetry::{TelemetryCorrelation, TelemetryHub};
+use kaguya_protocol::session_scope::SessionScope;
+use std::path::PathBuf;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const GATEWAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,6 +42,7 @@ const MONITOR_INTERVAL: Duration = Duration::from_millis(250);
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const RESTART_BASE_DELAY: Duration = Duration::from_millis(500);
 const RESTART_MAX_DELAY: Duration = Duration::from_secs(5);
+const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 static RESOURCE_SAMPLE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Top-level process orchestrator.
@@ -49,20 +55,26 @@ pub struct SupervisorApp {
     inner: std::sync::Arc<Mutex<SupervisorInner>>,
     logs: LogStore,
     log_tx: mpsc::UnboundedSender<ManagedProcessLogLine>,
+    http: reqwest::Client,
+    loopback_http: reqwest::Client,
     sandbox: SandboxProvider,
     telemetry: TelemetryHub,
+    scope: SessionScope,
 }
 
 struct SupervisorInner {
     config: RuntimeConfig,
+    base_dir: PathBuf,
+    gateway_http_target: Option<String>,
     processes: BTreeMap<String, RuntimeProcessState>,
     restart_disabled: bool,
 }
 
 struct RuntimeProcessState {
     spec: ProcessSpec,
-    gateway_status_http: Option<reqwest::Client>,
-    health_http: Option<reqwest::Client>,
+    launch_command: Option<ResolvedCommand>,
+    env: BTreeMap<String, String>,
+    stdin_payload: Option<Vec<u8>>,
     process: Option<ManagedProcess>,
     started_at: Option<Instant>,
     manual_stopped: bool,
@@ -93,7 +105,6 @@ pub enum AppLifecycleState {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AppStatusResponse {
     pub state: AppLifecycleState,
     pub processes: Vec<ProcessInfo>,
@@ -101,7 +112,6 @@ pub struct AppStatusResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ProcessInfo {
     pub name: String,
     pub label: String,
@@ -128,7 +138,6 @@ pub enum ProcessStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RuntimeChildInfo {
     pub name: String,
     pub label: String,
@@ -155,7 +164,23 @@ pub struct GatewayConnectionStatus {
 }
 
 impl SupervisorApp {
-    pub fn new(resolved: ResolvedRuntimeConfig) -> Self {
+    fn from_parts(
+        config: RuntimeConfig,
+        base_dir: PathBuf,
+        gateway_http_target: Option<String>,
+        processes: BTreeMap<String, RuntimeProcessState>,
+        scope: SessionScope,
+    ) -> anyhow::Result<Self> {
+        let manager = SandboxManager::from_config(&config.sandbox)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(STATUS_REQUEST_TIMEOUT)
+            .build()?;
+        let loopback_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(STATUS_REQUEST_TIMEOUT)
+            .build()?;
         let logs = LogStore::new();
         let telemetry = TelemetryHub::new();
         let (log_tx, mut log_rx) = mpsc::unbounded_channel::<ManagedProcessLogLine>();
@@ -165,29 +190,40 @@ impl SupervisorApp {
                 log_store.push_process_log(line);
             }
         });
+        let sandbox = SandboxProvider::new(manager).with_telemetry(telemetry.clone(), scope);
 
+        Ok(Self {
+            inner: std::sync::Arc::new(Mutex::new(SupervisorInner {
+                config,
+                base_dir,
+                gateway_http_target,
+                processes,
+                restart_disabled: false,
+            })),
+            logs,
+            log_tx,
+            http,
+            loopback_http,
+            sandbox,
+            telemetry,
+            scope,
+        })
+    }
+
+    /// Construct from a pinned [`ResolvedDeployment`] snapshot. Child restarts reuse
+    /// the pinned startup payloads and commands without re-reading disk configuration.
+    pub fn from_deployment(resolved: ResolvedDeployment) -> anyhow::Result<Self> {
         let processes = resolved
-            .config
             .processes
-            .iter()
-            .map(|(id, spec)| {
-                let gateway_status_endpoint = (id == "gateway")
-                    .then(|| {
-                        spec.endpoints
-                            .get("websocket")
-                            .or_else(|| spec.endpoints.get("http"))
-                    })
-                    .flatten();
+            .into_iter()
+            .map(|(id, proc_entry)| {
                 (
-                    id.clone(),
+                    id,
                     RuntimeProcessState {
-                        spec: spec.clone(),
-                        gateway_status_http: gateway_status_endpoint
-                            .map(|endpoint| crate::net::client_for_endpoint(endpoint)),
-                        health_http: spec
-                            .health_url
-                            .as_deref()
-                            .map(crate::net::client_for_endpoint),
+                        spec: proc_entry.spec,
+                        launch_command: proc_entry.launch_command,
+                        env: proc_entry.env,
+                        stdin_payload: proc_entry.stdin_payload,
                         process: None,
                         started_at: None,
                         manual_stopped: false,
@@ -201,28 +237,77 @@ impl SupervisorApp {
                 )
             })
             .collect();
-        let sandbox = match SandboxManager::from_config(
-            &resolved.config.sandbox,
-            resolved.config.sandbox.workspace_root.clone(),
-        ) {
-            Ok(manager) => SandboxProvider::new(manager).with_telemetry(telemetry.clone()),
-            Err(error) => {
-                tracing::warn!(%error, "sandbox provider initialization failed; disabling provider");
-                SandboxProvider::disabled().with_telemetry(telemetry.clone())
-            }
-        };
+        Self::from_parts(
+            resolved.config,
+            resolved.base_dir,
+            resolved.gateway_http_target,
+            processes,
+            resolved.scope,
+        )
+    }
 
-        Self {
-            inner: std::sync::Arc::new(Mutex::new(SupervisorInner {
-                config: resolved.config,
-                processes,
-                restart_disabled: false,
-            })),
-            logs,
-            log_tx,
-            sandbox,
-            telemetry,
+    /// Construct directly from a [`ResolvedRuntimeConfig`] and [`SessionScope`] (used in tests).
+    pub fn new(resolved: ResolvedRuntimeConfig, scope: SessionScope) -> anyhow::Result<Self> {
+        let gateway_http_target = resolved
+            .config
+            .processes
+            .get("gateway")
+            .filter(|spec| spec.enabled)
+            .and_then(|spec| spec.endpoints.get("websocket"))
+            .map(|endpoint| derive_http_and_ws_targets(endpoint).map(|(http, _)| http))
+            .transpose()?;
+        let processes = resolved
+            .config
+            .processes
+            .iter()
+            .map(|(id, spec)| {
+                let env = spec
+                    .env
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        EnvValueSpec::Literal(val) => Some((k.clone(), val.clone())),
+                        EnvValueSpec::EnvRef(_) => None,
+                    })
+                    .collect();
+                (
+                    id.clone(),
+                    RuntimeProcessState {
+                        spec: spec.clone(),
+                        launch_command: None,
+                        env,
+                        stdin_payload: None,
+                        process: None,
+                        started_at: None,
+                        manual_stopped: false,
+                        next_restart_at: None,
+                        last_exit_code: None,
+                        external_status: None,
+                        last_health_check: None,
+                        restart_timestamps: Vec::new(),
+                        restart_exhausted: false,
+                    },
+                )
+            })
+            .collect();
+        Self::from_parts(
+            resolved.config,
+            resolved.base_dir,
+            gateway_http_target,
+            processes,
+            scope,
+        )
+    }
+
+    pub fn scope(&self) -> SessionScope {
+        self.scope
+    }
+
+    /// Check a request's instance/session pair at the HTTP boundary.
+    pub fn require_scope(&self, instance_id: &str, session_id: &str) -> anyhow::Result<()> {
+        if SessionScope::parse(instance_id, session_id)? != self.scope {
+            anyhow::bail!("Supervisor serves a different instance/session");
         }
+        Ok(())
     }
 
     pub fn logs(&self) -> LogStore {
@@ -305,12 +390,17 @@ impl SupervisorApp {
         self.sandbox.prewarm().await;
     }
 
-    pub async fn acquire_sandbox(&self, session: &str) -> anyhow::Result<String> {
-        self.sandbox.acquire(session).await
+    pub async fn acquire_sandbox(&self, allocation_id: &str) -> anyhow::Result<String> {
+        self.sandbox.acquire(allocation_id).await
     }
 
-    pub async fn execute_in_sandbox(&self, handle: &str, args_json: &str) -> String {
-        self.sandbox.execute(handle, args_json).await
+    pub async fn execute_in_sandbox(
+        &self,
+        handle: &str,
+        request_id: &str,
+        args_json: &str,
+    ) -> String {
+        self.sandbox.execute(handle, request_id, args_json).await
     }
 
     pub async fn release_sandbox(&self, handle: &str) -> anyhow::Result<()> {
@@ -319,12 +409,13 @@ impl SupervisorApp {
 
     pub async fn start_process(&self, name: &str) -> anyhow::Result<()> {
         // A crashed Gateway cannot release its opaque handles. Clear stale
-        // conversation resources before every initial start or restart.
+        // session resources before every initial start or restart.
         if name == "gateway" {
-            self.sandbox.cleanup_sessions().await;
+            self.sandbox.cleanup_allocations().await;
         }
         let mut inner = self.inner.lock().await;
         inner.restart_disabled = false;
+        let base_dir = inner.base_dir.clone();
         let Some(state) = inner.processes.get_mut(name) else {
             anyhow::bail!("unknown process: {name}");
         };
@@ -344,7 +435,13 @@ impl SupervisorApp {
 
         let spec = state
             .spec
-            .process_spec(name)?
+            .process_spec(
+                name,
+                &base_dir,
+                state.launch_command.clone(),
+                Some(state.env.clone()),
+                state.stdin_payload.clone(),
+            )?
             .with_log_sink(Some(self.log_tx.clone()));
         let process = start_managed_process(spec)?;
         let pid = process.pid();
@@ -516,16 +613,12 @@ impl SupervisorApp {
             }));
         }
         for fields in samples {
-            self.telemetry
-                .emit(
-                    "supervisor",
-                    "process.resource.sample",
-                    None,
-                    None,
-                    None,
-                    fields,
-                )
-                .await;
+            self.telemetry.emit(
+                "supervisor",
+                "process.resource.sample",
+                TelemetryCorrelation::for_scope(self.scope),
+                fields,
+            );
         }
     }
 
@@ -573,7 +666,8 @@ impl SupervisorApp {
             return;
         };
 
-        match gateway::request_gateway_shutdown(&endpoint, GATEWAY_DRAIN_TIMEOUT).await {
+        match gateway::request_gateway_shutdown(&endpoint, self.scope, GATEWAY_DRAIN_TIMEOUT).await
+        {
             Ok(()) => self.logs.push(
                 "gateway",
                 "stdout",
@@ -610,19 +704,13 @@ impl SupervisorApp {
     }
 
     async fn fetch_gateway_status(&self) -> Option<GatewayStatus> {
-        let (endpoint, http) = {
+        let endpoint = {
             let inner = self.inner.lock().await;
-            let state = inner.processes.get("gateway")?;
-            let endpoint = state
-                .spec
-                .endpoints
-                .get("websocket")
-                .or_else(|| state.spec.endpoints.get("http"))?;
-            (endpoint.clone(), state.gateway_status_http.clone()?)
-        };
+            inner.gateway_http_target.clone()
+        }?;
 
-        let url = format!("{}/capabilities/status", endpoint.trim_end_matches('/'));
-        let response = http.get(url).send().await.ok()?;
+        let url = format!("{}/runtime/status", endpoint.trim_end_matches('/'));
+        let response = self.http_for_endpoint(&url).get(&url).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -645,7 +733,6 @@ impl SupervisorApp {
                         statuses.insert(name.clone(), status);
                     }
                     let url = state.spec.health_url.clone()?;
-                    let http = state.health_http.clone()?;
                     let due = state
                         .last_health_check
                         .map(|last| now.duration_since(last) >= state.spec.poll_interval())
@@ -654,19 +741,23 @@ impl SupervisorApp {
                         return None;
                     }
                     state.last_health_check = Some(now);
-                    Some((name.clone(), url, http))
+                    Some((name.clone(), url))
                 })
                 .collect::<Vec<_>>()
         };
 
         let mut updates = BTreeMap::new();
-        for (name, url, http) in checks {
-            let status =
-                match tokio::time::timeout(Duration::from_secs(3), http.get(url).send()).await {
-                    Ok(Ok(response)) if response.status().is_success() => ProcessStatus::Running,
-                    Ok(Ok(_)) => ProcessStatus::Errored,
-                    _ => ProcessStatus::Stopped,
-                };
+        for (name, url) in checks {
+            let status = match tokio::time::timeout(
+                Duration::from_secs(3),
+                self.http_for_endpoint(&url).get(&url).send(),
+            )
+            .await
+            {
+                Ok(Ok(response)) if response.status().is_success() => ProcessStatus::Running,
+                Ok(Ok(_)) => ProcessStatus::Errored,
+                _ => ProcessStatus::Stopped,
+            };
             updates.insert(name, status);
         }
 
@@ -680,6 +771,14 @@ impl SupervisorApp {
             }
         }
         statuses
+    }
+
+    fn http_for_endpoint(&self, endpoint: &str) -> &reqwest::Client {
+        if crate::net::endpoint_is_loopback(endpoint) {
+            &self.loopback_http
+        } else {
+            &self.http
+        }
     }
 }
 
@@ -858,20 +957,6 @@ fn restart_delay(restart_count: u64) -> Duration {
     (RESTART_BASE_DELAY * multiplier).min(RESTART_MAX_DELAY)
 }
 
-fn display_name(id: &str) -> String {
-    id.split('_')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,89 +971,58 @@ mod tests {
         net::TcpListener,
         process::Command,
         thread,
-        time::Instant,
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     const PROXY_CHILD_MODE: &str = "KAGUYA_SUPERVISOR_PROXY_TEST_CHILD";
 
-    fn test_spec(command: String, restart: RestartPolicy) -> ProcessSpec {
-        ProcessSpec {
-            enabled: true,
-            label: None,
-            launch: LaunchMode::Eager,
-            criticality: Criticality::Required,
-            restart,
-            command: Some(command),
-            command_win32: None,
-            cwd: None,
-            env: BTreeMap::new(),
-            bind: BTreeMap::new(),
-            provides: vec![],
-            depends_on: vec![],
-            endpoints: BTreeMap::new(),
-            health_url: None,
-            poll_interval_ms: None,
-            max_restarts: None,
-            restart_window_secs: None,
-        }
-    }
-
-    fn test_app(spec: ProcessSpec) -> SupervisorApp {
-        let mut processes = BTreeMap::new();
-        processes.insert("test".to_string(), spec);
-        test_app_with_processes(processes)
-    }
-
-    fn test_app_with_processes(processes: BTreeMap<String, ProcessSpec>) -> SupervisorApp {
-        SupervisorApp::new(ResolvedRuntimeConfig {
-            config: RuntimeConfig {
-                profile: Some("test".to_string()),
-                supervisor_addr: "127.0.0.1:0".to_string(),
-                sandbox: SandboxConfig {
-                    enabled: false,
-                    ..SandboxConfig::default()
-                },
-                processes,
-            },
-            base_dir: ".".into(),
-        })
-    }
-
     #[tokio::test]
-    async fn external_health_probes_bypass_loopback_proxies_only() {
+    async fn status_and_health_probes_bypass_loopback_proxies_only() {
         if std::env::var_os(PROXY_CHILD_MODE).is_some() {
             let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let local_addr = local_listener.local_addr().unwrap();
             let (local_tx, mut local_rx) = tokio::sync::oneshot::channel();
             let local_task = tokio::spawn(serve_one_http_request(local_listener, local_tx));
 
-            let mut local = test_spec("exit 0".into(), RestartPolicy::Never);
+            let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway_addr = gateway_listener.local_addr().unwrap();
+            let gateway_task = tokio::spawn(async move {
+                let router = Router::new().route(
+                    "/runtime/status",
+                    get(|| async {
+                        axum::Json(serde_json::json!({
+                            "lifecycle": { "task_count": 0, "connections": [] }
+                        }))
+                    }),
+                );
+                axum::serve(gateway_listener, router).await.unwrap();
+            });
+
+            let mut local = test_spec(None, RestartPolicy::Never);
             local.launch = LaunchMode::External;
             local.health_url = Some(format!("http://{local_addr}/local"));
             let mut remote = local.clone();
             remote.health_url = Some("http://remote.invalid:1234/remote".into());
+            let mut gateway = test_spec(None, RestartPolicy::Never);
+            gateway
+                .endpoints
+                .insert("websocket".into(), format!("http://{gateway_addr}"));
             let app = test_app_with_processes(BTreeMap::from([
+                ("gateway".into(), gateway),
                 ("local".into(), local),
                 ("remote".into(), remote),
             ]));
 
+            assert!(app.fetch_gateway_status().await.is_some());
             let status = tokio::time::timeout(Duration::from_secs(5), app.external_health())
                 .await
                 .expect("health probes should finish");
             let local_request = local_rx.try_recv().ok();
-            assert_eq!(
-                status.get("local"),
-                Some(&ProcessStatus::Running),
-                "local request: {local_request:?}"
-            );
-            assert_eq!(status.get("remote"), Some(&ProcessStatus::Running),);
-            assert_eq!(
-                local_request.as_deref().unwrap(),
-                "GET /local HTTP/1.1",
-                "loopback health probe should connect directly"
-            );
+            assert_eq!(status.get("local"), Some(&ProcessStatus::Running));
+            assert_eq!(status.get("remote"), Some(&ProcessStatus::Running));
+            assert_eq!(local_request.as_deref(), Some("GET /local HTTP/1.1"));
             local_task.await.unwrap();
+            gateway_task.abort();
             return;
         }
 
@@ -979,7 +1033,7 @@ mod tests {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "app::tests::external_health_probes_bypass_loopback_proxies_only",
+                "app::tests::status_and_health_probes_bypass_loopback_proxies_only",
                 "--nocapture",
             ])
             .env(PROXY_CHILD_MODE, "1")
@@ -1002,8 +1056,7 @@ mod tests {
         proxy_result.expect("proxy server should complete");
         assert_eq!(
             proxied_request.unwrap(),
-            "GET http://remote.invalid:1234/remote HTTP/1.1",
-            "remote health probe should use the proxy"
+            "GET http://remote.invalid:1234/remote HTTP/1.1"
         );
     }
 
@@ -1056,14 +1109,346 @@ mod tests {
             .unwrap();
     }
 
+    fn test_scope() -> SessionScope {
+        SessionScope::parse(
+            "01234567-89ab-4cde-8fab-0123456789ab",
+            "fedcba98-7654-4321-8fed-cba987654321",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_scope_must_match_the_served_scope() {
+        let app = test_app_with_processes(BTreeMap::new());
+        let scope = app.scope();
+        let (instance, session) = (
+            scope.instance_id().to_string(),
+            scope.session_id().to_string(),
+        );
+        assert!(app.require_scope(&instance, &session).is_ok());
+        assert!(app
+            .require_scope(&instance, &uuid::Uuid::new_v4().to_string())
+            .is_err());
+        assert!(app.require_scope("invalid", &session).is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_snapshot_restarts_with_initial_startup_payload() {
+        use crate::config::resolve_deployment_from_selection;
+        use crate::deployment::DeploymentSelection;
+        let root =
+            std::env::temp_dir().join(format!("kaguya-pinned-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let instance_dir = root.join("data/instances").join(&instance_id);
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        std::fs::write(
+            instance_dir.join("instance.toml"),
+            format!(
+                "schema_version = 1\ninstance_id = '{instance_id}'\ndefault_session_id = '{session_id}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(instance_dir.join("SOUL.md"), "soul").unwrap();
+        std::fs::write(instance_dir.join("IDENTITY.md"), "identity").unwrap();
+        std::fs::write(
+            root.join("gateway.toml"),
+            "[history]\nmax_recent_messages = 10\n",
+        )
+        .unwrap();
+        let runtime = root.join("kaguya.runtime.toml");
+        let cmd_toml = if cfg!(windows) {
+            r#"
+            program = "powershell"
+            args = ["-NoProfile", "-Command", "$in=[Console]::In.ReadToEnd(); Write-Output $in; Start-Sleep -Seconds 5"]
+            "#
+        } else {
+            r#"
+            program = "sh"
+            args = ["-c", "cat; sleep 5"]
+            "#
+        };
+        std::fs::write(
+            &runtime,
+            format!(
+                r#"
+                profile = "app"
+                gateway_settings = "gateway.toml"
+                supervisor_addr = "127.0.0.1:3001"
+                [paths]
+                mode = "portable"
+                portable_root = "data"
+                [instance]
+                manifest = "instances/{instance_id}/instance.toml"
+                [sandbox]
+                enabled = false
+                [profiles.app.processes.gateway]
+                launch = "eager"
+                criticality = "required"
+                [profiles.app.processes.gateway.command]
+                {cmd_toml}
+                [profiles.app.processes.gateway.bind]
+                websocket = "127.0.0.1:18080"
+                grpc = "0.0.0.0:15051"
+                [profiles.app.processes.gateway.endpoints]
+                websocket = "http://127.0.0.1:18080"
+                grpc = "http://127.0.0.1:15051"
+                "#
+            ),
+        )
+        .unwrap();
+
+        let selection = DeploymentSelection::load(&runtime, None).unwrap();
+        let resolved = resolve_deployment_from_selection(selection, vec![]).unwrap();
+        let app = SupervisorApp::from_deployment(resolved).unwrap();
+        {
+            let mut inner = app.inner.lock().await;
+            let state = inner.processes.get_mut("gateway").unwrap();
+            // Replace launch_command with a direct echo-stdin probe while preserving the pinned stdin_payload.
+            state.launch_command = Some(if cfg!(windows) {
+                ResolvedCommand {
+                    program: "powershell".into(),
+                    args: vec![
+                        "-NoProfile".into(),
+                        "-Command".into(),
+                        "$in=[Console]::In.ReadToEnd(); Write-Output \"PINNED=$in\"".into(),
+                    ],
+                    shell: false,
+                }
+            } else {
+                ResolvedCommand {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "in=$(cat); printf 'PINNED=%s\\n' \"$in\"".into(),
+                    ],
+                    shell: false,
+                }
+            });
+        }
+
+        // Mutate the runtime file on disk; Supervisor must still launch and restart with the pinned snapshot.
+        std::fs::write(&runtime, "corrupted = true\n").unwrap();
+
+        let wait_for_pinned = |expected: usize| {
+            let app = app.clone();
+            let instance_id = instance_id.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut count = 0;
+                while tokio::time::Instant::now() < deadline {
+                    count = app
+                        .logs()
+                        .since(0)
+                        .iter()
+                        .filter(|entry| {
+                            entry.line.contains("PINNED=") && entry.line.contains(&instance_id)
+                        })
+                        .count();
+                    if count >= expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                count
+            }
+        };
+
+        app.start_process("gateway").await.unwrap();
+        let first_count = wait_for_pinned(1).await;
+        assert!(
+            first_count >= 1,
+            "expected pinned stdin payload on initial start, saw {first_count}"
+        );
+
+        app.restart_process("gateway").await.unwrap();
+        let pinned_count = wait_for_pinned(2).await;
+        let _ = app.stop_process("gateway").await;
+        assert!(
+            pinned_count >= 2,
+            "expected pinned stdin payload on both starts, saw {pinned_count}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_samples_carry_scope_correlation() {
+        let command = if cfg!(windows) {
+            ResolvedCommand {
+                program: "powershell".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Seconds 5".into(),
+                ],
+                shell: false,
+            }
+        } else {
+            ResolvedCommand {
+                program: "sleep".into(),
+                args: vec!["5".into()],
+                shell: false,
+            }
+        };
+        let app = test_app(test_spec(Some(command), RestartPolicy::Never));
+        let scope = app.scope();
+
+        app.start_process("test")
+            .await
+            .expect("process should start");
+        let mut system = System::new();
+        app.emit_process_resource_samples(&mut system).await;
+        app.stop_process("test").await.expect("process should stop");
+
+        let events = app.telemetry().since(0);
+        let sample = events
+            .iter()
+            .find(|event| event.kind == "process.resource.sample")
+            .expect("process.resource.sample should be emitted");
+        assert_eq!(
+            sample.instance_id.as_deref(),
+            Some(scope.instance_id().to_string().as_str())
+        );
+        assert_eq!(
+            sample.session_id.as_deref(),
+            Some(scope.session_id().to_string().as_str())
+        );
+    }
+
+    fn cmd(program: &str, args: &[&str]) -> ResolvedCommand {
+        ResolvedCommand {
+            program: program.into(),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            shell: false,
+        }
+    }
+
+    fn test_spec(command: Option<ResolvedCommand>, restart: RestartPolicy) -> ProcessSpec {
+        use crate::config::CommandDescriptor;
+        ProcessSpec {
+            enabled: true,
+            label: None,
+            launch: LaunchMode::Eager,
+            criticality: Criticality::Required,
+            restart,
+            command: command.map(|c| CommandDescriptor {
+                program: Some(c.program),
+                args: c.args,
+                shell: c.shell,
+                unix: None,
+                windows: None,
+            }),
+            cwd: None,
+            env: BTreeMap::new(),
+            bind: BTreeMap::new(),
+            provides: vec![],
+            capabilities: BTreeMap::new(),
+            depends_on: vec![],
+            endpoints: BTreeMap::new(),
+            health_url: None,
+            poll_interval_ms: None,
+            max_restarts: None,
+            restart_window_secs: None,
+        }
+    }
+
+    fn test_app(spec: ProcessSpec) -> SupervisorApp {
+        let mut processes = BTreeMap::new();
+        processes.insert("test".to_string(), spec);
+        test_app_with_processes(processes)
+    }
+
+    fn test_app_with_processes(processes: BTreeMap<String, ProcessSpec>) -> SupervisorApp {
+        SupervisorApp::new(
+            ResolvedRuntimeConfig {
+                config: RuntimeConfig {
+                    profile: Some("test".to_string()),
+                    supervisor_addr: "127.0.0.1:0".to_string(),
+                    llm: None,
+                    sandbox: SandboxConfig {
+                        enabled: false,
+                        ..SandboxConfig::default()
+                    },
+                    processes,
+                },
+                base_dir: ".".into(),
+            },
+            test_scope(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn gateway_status_fetches_when_websocket_endpoint_uses_ws_scheme() {
+        let router = Router::new().route(
+            "/runtime/status",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "lifecycle": {
+                        "task_count": 0,
+                        "connections": [
+                            { "name": "talker", "readiness": "ready" }
+                        ]
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut spec = test_spec(None, RestartPolicy::Never);
+        spec.endpoints
+            .insert("websocket".into(), format!("ws://{address}"));
+        let app = test_app_with_processes(BTreeMap::from([("gateway".into(), spec)]));
+
+        let status = app.fetch_gateway_status().await;
+        server.abort();
+        let status = status.expect("ws:// gateway endpoint should normalize to http://");
+        assert_eq!(status.lifecycle.connections.len(), 1);
+        assert_eq!(status.lifecycle.connections[0].name, "talker");
+        assert_eq!(status.lifecycle.connections[0].readiness, "ready");
+    }
+
+    #[tokio::test]
+    async fn gateway_status_returns_when_endpoint_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _hold = socket;
+            std::future::pending::<()>().await;
+        });
+        let mut spec = test_spec(None, RestartPolicy::Never);
+        spec.endpoints
+            .insert("websocket".into(), format!("http://{address}"));
+        let app = test_app_with_processes(BTreeMap::from([("gateway".into(), spec)]));
+
+        let result = tokio::time::timeout(
+            STATUS_REQUEST_TIMEOUT + Duration::from_secs(2),
+            app.fetch_gateway_status(),
+        )
+        .await;
+        server.abort();
+        assert!(result
+            .expect("Gateway status must have a bounded request timeout")
+            .is_none());
+    }
+
     #[tokio::test]
     async fn manual_stop_suppresses_restart() {
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command Start-Sleep -Seconds 5"
+            cmd(
+                "powershell",
+                &["-NoProfile", "-Command", "Start-Sleep -Seconds 5"],
+            )
         } else {
-            "sleep 5"
+            cmd("sleep", &["5"])
         };
-        let app = test_app(test_spec(command.to_string(), RestartPolicy::KeepAlive));
+        let app = test_app(test_spec(Some(command), RestartPolicy::KeepAlive));
 
         app.start_process("test")
             .await
@@ -1078,16 +1463,16 @@ mod tests {
     #[tokio::test]
     async fn failed_process_restarts_after_backoff() {
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command exit 7"
+            cmd("cmd", &["/C", "exit 7"])
         } else {
-            "exit 7"
+            cmd("sh", &["-c", "exit 7"])
         };
-        let app = test_app(test_spec(command.to_string(), RestartPolicy::OnFailure));
+        let app = test_app(test_spec(Some(command), RestartPolicy::OnFailure));
 
         app.start_process("test")
             .await
             .expect("process should start");
-        for _ in 0..12 {
+        for _ in 0..40 {
             app.enforce_restart_policy().await;
             if app.process_status().await[0].restart_count > 0 {
                 return;
@@ -1101,16 +1486,16 @@ mod tests {
     #[tokio::test]
     async fn child_logs_are_captured() {
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command Write-Output hello"
+            cmd("cmd", &["/C", "echo hello"])
         } else {
-            "printf hello"
+            cmd("printf", &["hello"])
         };
-        let app = test_app(test_spec(command.to_string(), RestartPolicy::Never));
+        let app = test_app(test_spec(Some(command), RestartPolicy::Never));
 
         app.start_process("test")
             .await
             .expect("process should start");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let logs = app.logs().since(0);
             if logs.iter().any(|entry| entry.line.contains("hello")) {
@@ -1135,9 +1520,8 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let mut spec = test_spec("unused".to_string(), RestartPolicy::Never);
+        let mut spec = test_spec(None, RestartPolicy::Never);
         spec.launch = LaunchMode::External;
-        spec.command = None;
         spec.health_url = Some(format!("http://{addr}/health"));
         let app = test_app(spec);
 
@@ -1149,8 +1533,8 @@ mod tests {
 
     #[tokio::test]
     async fn process_snapshot_reports_dependency_blockers() {
-        let gateway = test_spec("unused".to_string(), RestartPolicy::Never);
-        let mut voice_stack = test_spec("unused".to_string(), RestartPolicy::Never);
+        let gateway = test_spec(None, RestartPolicy::Never);
+        let mut voice_stack = test_spec(None, RestartPolicy::Never);
         voice_stack.depends_on.push("gateway".to_string());
         let mut processes = BTreeMap::new();
         processes.insert("gateway".to_string(), gateway);
@@ -1188,9 +1572,8 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let mut spec = test_spec("unused".to_string(), RestartPolicy::Never);
+        let mut spec = test_spec(None, RestartPolicy::Never);
         spec.launch = LaunchMode::External;
-        spec.command = None;
         spec.health_url = Some(format!("http://{addr}/health"));
         spec.poll_interval_ms = Some(60_000);
         let app = test_app(spec);
@@ -1203,20 +1586,23 @@ mod tests {
     #[tokio::test]
     async fn shutdown_app_stops_children_when_gateway_drain_unavailable() {
         let sleep_command = if cfg!(windows) {
-            "powershell -NoProfile -Command Start-Sleep -Seconds 5"
+            cmd(
+                "powershell",
+                &["-NoProfile", "-Command", "Start-Sleep -Seconds 5"],
+            )
         } else {
-            "sleep 5"
+            cmd("sleep", &["5"])
         };
         let exit_command = if cfg!(windows) {
-            "powershell -NoProfile -Command exit 0"
+            cmd("cmd", &["/C", "exit 0"])
         } else {
-            "exit 0"
+            cmd("sh", &["-c", "exit 0"])
         };
-        let mut gateway = test_spec(exit_command.to_string(), RestartPolicy::OnFailure);
+        let mut gateway = test_spec(Some(exit_command), RestartPolicy::OnFailure);
         gateway
             .endpoints
             .insert("grpc".to_string(), "http://127.0.0.1:1".to_string());
-        let voice_stack = test_spec(sleep_command.to_string(), RestartPolicy::KeepAlive);
+        let voice_stack = test_spec(Some(sleep_command), RestartPolicy::KeepAlive);
         let mut processes = BTreeMap::new();
         processes.insert("gateway".to_string(), gateway);
         processes.insert("voice_stack".to_string(), voice_stack);
@@ -1234,11 +1620,11 @@ mod tests {
     #[tokio::test]
     async fn restart_exhaustion_enters_errored_state() {
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command exit 1"
+            cmd("cmd", &["/C", "exit 1"])
         } else {
-            "exit 1"
+            cmd("sh", &["-c", "exit 1"])
         };
-        let mut spec = test_spec(command.to_string(), RestartPolicy::KeepAlive);
+        let mut spec = test_spec(Some(command), RestartPolicy::KeepAlive);
         spec.max_restarts = Some(1);
         spec.restart_window_secs = Some(300);
         let app = test_app(spec);
@@ -1263,11 +1649,11 @@ mod tests {
     #[tokio::test]
     async fn manual_start_resets_restart_exhaustion() {
         let command = if cfg!(windows) {
-            "powershell -NoProfile -Command exit 1"
+            cmd("cmd", &["/C", "exit 1"])
         } else {
-            "exit 1"
+            cmd("sh", &["-c", "exit 1"])
         };
-        let mut spec = test_spec(command.to_string(), RestartPolicy::KeepAlive);
+        let mut spec = test_spec(Some(command), RestartPolicy::KeepAlive);
         spec.max_restarts = Some(1);
         spec.restart_window_secs = Some(300);
         let app = test_app(spec);

@@ -1,20 +1,18 @@
 //! Hybrid RAG Engine — BM25 (FTS5) + incremental vector + RRF.
-//! LSP integration is stale/deferred — see lsp.rs.
 
 pub mod embedder;
-pub mod lsp;
 pub mod ranker;
 pub mod retriever;
 pub mod store;
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use tracing::info;
 
-use crate::capabilities::RagCapability;
+use crate::capabilities::{RagCapability, RetrievedMemory};
 use crate::config::RagConfig;
 use crate::lifecycle::Readiness;
-use crate::proto;
+use crate::storage::KaguyaDb;
 use embedder::Embedder;
 use retriever::HybridRetriever;
 use store::{MemoryEntry, MemoryType, RagStore};
@@ -28,8 +26,17 @@ pub struct RagEngine {
 }
 
 impl RagEngine {
-    pub fn new(config: &RagConfig, _workspace_root: PathBuf) -> anyhow::Result<Self> {
-        let store = Arc::new(RagStore::open(&config.db_path)?);
+    pub fn new(config: &RagConfig, db_path: &Path) -> anyhow::Result<Self> {
+        let db = KaguyaDb::open(db_path)?;
+        Self::with_db(config, db)
+    }
+
+    pub fn with_db(config: &RagConfig, db: KaguyaDb) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.rrf_k.is_finite() && config.rrf_k > 0.0,
+            "rag.rrf_k must be finite and positive"
+        );
+        let store = Arc::new(RagStore::from_db(db));
         let embedder = config
             .embedding_url
             .as_ref()
@@ -38,13 +45,15 @@ impl RagEngine {
             Arc::clone(&store),
             embedder.clone(),
             config.top_k,
+            config.rrf_k,
             config.max_chars_per_result,
         );
 
         info!(
-            "RAG engine initialized (embedder={}, top_k={}, max_storage_chars={:?})",
+            "RAG engine initialized (embedder={}, top_k={}, rrf_k={}, max_storage_chars={:?})",
             embedder.is_some(),
             config.top_k,
+            config.rrf_k,
             config.max_storage_chars,
         );
         Ok(Self {
@@ -56,20 +65,17 @@ impl RagEngine {
         })
     }
 
-    pub async fn retrieve(&self, query: &str) -> Vec<proto::RetrievalResult> {
+    pub async fn retrieve(&self, query: &str) -> Vec<RetrievedMemory> {
         self.retriever.retrieve(query).await
     }
 
-    /// Post-turn memory evaluation. Phase-1 placeholder: keyword triggers
-    /// produce typed memory entries. Stores full user/assistant content
-    /// (only the defensive `max_storage_chars` cap applies); any output-side
-    /// budgeting happens at retrieval / export time, not here. To be
-    /// replaced with LLM-based extraction in Phase 2.
+    /// Post-response memory evaluation. Keyword triggers produce typed memory
+    /// entries linked via `memory_sources` to `source_record_ids`.
     pub async fn evaluate_and_store(
         &self,
         user_input: &str,
         assistant_response: &str,
-        turn_id: &str,
+        source_record_ids: &[String],
     ) {
         let extractions = Self::extract_memories(user_input, assistant_response);
         for (raw_content, mem_type) in extractions {
@@ -81,10 +87,13 @@ impl RagEngine {
                 id: uuid::Uuid::new_v4().to_string(),
                 content,
                 memory_type: mem_type,
-                source: turn_id.to_string(),
                 created_at: chrono::Utc::now().timestamp_millis(),
             };
-            if let Err(e) = self.store.insert_memory(&entry).await {
+            if let Err(e) = self
+                .store
+                .insert_memory_with_sources(&entry, source_record_ids)
+                .await
+            {
                 tracing::error!("Failed to store memory: {e}");
             }
         }
@@ -153,12 +162,17 @@ impl RagCapability for RagEngine {
         "sqlite-hybrid"
     }
 
-    async fn retrieve(&self, query: &str) -> Vec<proto::RetrievalResult> {
+    async fn retrieve(&self, query: &str) -> Vec<RetrievedMemory> {
         self.retriever.retrieve(query).await
     }
 
-    async fn evaluate_and_store(&self, user_input: &str, assistant_response: &str, turn_id: &str) {
-        RagEngine::evaluate_and_store(self, user_input, assistant_response, turn_id).await
+    async fn evaluate_and_store(
+        &self,
+        user_input: &str,
+        assistant_response: &str,
+        source_record_ids: &[String],
+    ) {
+        RagEngine::evaluate_and_store(self, user_input, assistant_response, source_record_ids).await
     }
 
     async fn export_memory_md(&self) -> String {
@@ -254,13 +268,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_memories_handles_short_turn_pair() {
-        // Short turns shouldn't flood the store with conversation rows —
+    fn extract_memories_handles_short_exchange() {
+        // Short exchanges shouldn't flood the store with conversation rows —
         // the > 20-char gate filters out greetings.
         let mems = RagEngine::extract_memories("hi", "hello");
         assert!(
             !mems.iter().any(|(_, t)| *t == MemoryType::Conversation),
-            "short turns must not produce a Conversation entry"
+            "short exchanges must not produce a Conversation entry"
         );
     }
 }

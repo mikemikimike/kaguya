@@ -100,23 +100,28 @@ async fn process_restart(
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 struct SandboxStatus {
     enabled: bool,
     backend: String,
+    instance_id: String,
+    session_id: String,
 }
 
 async fn sandbox_status(State(app): State<SupervisorApp>) -> Json<SandboxStatus> {
+    let scope = app.scope();
     Json(SandboxStatus {
         enabled: app.sandbox_enabled(),
         backend: app.sandbox_backend().to_string(),
+        instance_id: scope.instance_id().to_string(),
+        session_id: scope.session_id().to_string(),
     })
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SandboxAcquireRequest {
+    instance_id: String,
     session_id: String,
+    allocation_id: String,
 }
 
 #[derive(serde::Serialize)]
@@ -129,7 +134,11 @@ async fn sandbox_acquire(
     State(app): State<SupervisorApp>,
     Json(request): Json<SandboxAcquireRequest>,
 ) -> Json<SandboxAcquireResponse> {
-    match app.acquire_sandbox(&request.session_id).await {
+    let acquired = match app.require_scope(&request.instance_id, &request.session_id) {
+        Ok(()) => app.acquire_sandbox(&request.allocation_id).await,
+        Err(error) => Err(error),
+    };
+    match acquired {
         Ok(handle) => Json(SandboxAcquireResponse {
             handle: Some(handle),
             error: None,
@@ -142,8 +151,10 @@ async fn sandbox_acquire(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SandboxExecuteRequest {
+    instance_id: String,
+    session_id: String,
+    request_id: String,
     args_json: String,
 }
 
@@ -157,16 +168,32 @@ async fn sandbox_execute(
     Path(handle): Path<String>,
     Json(request): Json<SandboxExecuteRequest>,
 ) -> Json<SandboxExecuteResponse> {
-    Json(SandboxExecuteResponse {
-        content: app.execute_in_sandbox(&handle, &request.args_json).await,
-    })
+    let content = match app.require_scope(&request.instance_id, &request.session_id) {
+        Ok(()) => {
+            app.execute_in_sandbox(&handle, &request.request_id, &request.args_json)
+                .await
+        }
+        Err(error) => crate::sandbox::ExecResult::backend_error(error.to_string()).to_tool_json(),
+    };
+    Json(SandboxExecuteResponse { content })
+}
+
+#[derive(Deserialize)]
+struct SandboxReleaseRequest {
+    instance_id: String,
+    session_id: String,
 }
 
 async fn sandbox_release(
     State(app): State<SupervisorApp>,
     Path(handle): Path<String>,
+    Json(request): Json<SandboxReleaseRequest>,
 ) -> Json<ActionResult> {
-    Json(action_result(app.release_sandbox(&handle).await))
+    let released = match app.require_scope(&request.instance_id, &request.session_id) {
+        Ok(()) => app.release_sandbox(&handle).await,
+        Err(error) => Err(error),
+    };
+    Json(action_result(released))
 }
 
 async fn logs_since(
@@ -209,8 +236,23 @@ async fn logs_stream(
 async fn telemetry_ingest(
     State(app): State<SupervisorApp>,
     Json(request): Json<IncomingTelemetryEvent>,
-) -> impl IntoResponse {
-    Json(app.telemetry().emit_incoming(request).await)
+) -> Result<Json<crate::telemetry::TelemetryEvent>, (axum::http::StatusCode, Json<serde_json::Value>)>
+{
+    let (Some(instance_id), Some(session_id)) = (&request.instance_id, &request.session_id) else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({"error": "telemetry instance/session correlation is required"}),
+            ),
+        ));
+    };
+    if app.require_scope(instance_id, session_id).is_err() {
+        return Err((
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "telemetry instance/session correlation mismatch"})),
+        ));
+    }
+    Ok(Json(app.telemetry().emit_incoming(request)))
 }
 
 async fn telemetry_since(
@@ -279,17 +321,27 @@ mod tests {
 
     use super::*;
     use crate::config::{ResolvedRuntimeConfig, RuntimeConfig, SandboxConfig};
+    use kaguya_protocol::session_scope::SessionScope;
 
     fn test_app() -> SupervisorApp {
-        SupervisorApp::new(ResolvedRuntimeConfig {
-            config: RuntimeConfig {
-                profile: Some("test".into()),
-                supervisor_addr: "127.0.0.1:0".into(),
-                sandbox: SandboxConfig::default(),
-                processes: BTreeMap::new(),
+        SupervisorApp::new(
+            ResolvedRuntimeConfig {
+                config: RuntimeConfig {
+                    profile: Some("test".into()),
+                    supervisor_addr: "127.0.0.1:0".into(),
+                    llm: None,
+                    sandbox: SandboxConfig::default(),
+                    processes: BTreeMap::new(),
+                },
+                base_dir: ".".into(),
             },
-            base_dir: ".".into(),
-        })
+            SessionScope::parse(
+                &uuid::Uuid::new_v4().to_string(),
+                &uuid::Uuid::new_v4().to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -311,10 +363,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["enabled"], true);
+        // The status reports the served scope in flat snake_case IDs.
+        assert!(status.get("instanceId").is_none());
+        let instance_id = status["instance_id"].as_str().unwrap().to_string();
+        let session_id = status["session_id"].as_str().unwrap().to_string();
+        let allocation_id = uuid::Uuid::new_v4().to_string();
+        let binding = serde_json::json!({"instance_id": instance_id, "session_id": session_id});
+        let other_instance = uuid::Uuid::new_v4().to_string();
+        let rejected_acquire: serde_json::Value = client
+            .post(format!("{base}/api/sandbox/acquire"))
+            .json(&serde_json::json!({
+                "instance_id": other_instance,
+                "session_id": session_id,
+                "allocation_id": uuid::Uuid::new_v4().to_string(),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(rejected_acquire["handle"].is_null());
 
         let acquired: serde_json::Value = client
             .post(format!("{base}/api/sandbox/acquire"))
-            .json(&serde_json::json!({"sessionId": "http-contract"}))
+            .json(&serde_json::json!({
+                "instance_id": instance_id,
+                "session_id": session_id,
+                "allocation_id": allocation_id,
+            }))
             .send()
             .await
             .unwrap()
@@ -323,10 +400,24 @@ mod tests {
             .unwrap();
         let handle = acquired["handle"].as_str().unwrap();
 
+        let rejected_release: serde_json::Value = client
+            .delete(format!("{base}/api/sandbox/{handle}"))
+            .json(&serde_json::json!({"instance_id": other_instance, "session_id": session_id}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rejected_release["ok"], false);
+
         let executed: serde_json::Value = client
             .post(format!("{base}/api/sandbox/{handle}/execute"))
             .json(&serde_json::json!({
-                "argsJson": r#"{"language":"python","code":"print('control-plane')"}"#
+                "instance_id": instance_id,
+                "session_id": session_id,
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "args_json": r#"{"language":"python","code":"print('control-plane')"}"#
             }))
             .send()
             .await
@@ -344,6 +435,7 @@ mod tests {
 
         let released: serde_json::Value = client
             .delete(format!("{base}/api/sandbox/{handle}"))
+            .json(&binding)
             .send()
             .await
             .unwrap()
@@ -358,7 +450,7 @@ mod tests {
     async fn logs_snapshot_exposes_normalized_entries() {
         let app = test_app();
         app.logs().push(
-            "talker_standalone",
+            "voice_stack",
             "stderr",
             "2026-08-15 10:00:00 [voice.listener] WARNING: microphone unavailable",
         );
@@ -391,10 +483,13 @@ mod tests {
 
     #[tokio::test]
     async fn telemetry_ingest_exposes_events_and_metrics() {
+        let app = test_app();
+        let instance_id = app.scope().instance_id().to_string();
+        let session_id = app.scope().session_id().to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(listener, router(test_app())).await.unwrap();
+            axum::serve(listener, router(app)).await.unwrap();
         });
         let base = format!("http://{addr}");
         let client = crate::net::client_for_endpoint(&base);
@@ -404,8 +499,9 @@ mod tests {
             .json(&serde_json::json!({
                 "source": "gateway",
                 "kind": "rag.retrieve.completed",
-                "conversationId": "conversation",
-                "turnId": "turn",
+                "instance_id": instance_id,
+                "session_id": session_id,
+                "generation_id": "generation",
                 "fields": {
                     "duration_ms": 9,
                     "fused_hits": 2,
@@ -419,6 +515,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(event["kind"], "rag.retrieve.completed");
+        assert_eq!(event["instance_id"], instance_id);
+        assert_eq!(event["session_id"], session_id);
+        assert_eq!(event["generation_id"], "generation");
+        assert!(event.get("instanceId").is_none());
+        assert!(event.get("conversation_id").is_none());
         assert_eq!(event["id"], 1);
 
         let events: serde_json::Value = client
@@ -440,8 +541,11 @@ mod tests {
             .json()
             .await
             .unwrap();
+        assert_eq!(metrics["total_events"], 1);
+        assert!(metrics.get("totalEvents").is_none());
         assert_eq!(metrics["rag"]["retrievals"], 1);
         assert_eq!(metrics["rag"]["hits"], 1);
+        assert_eq!(metrics["rag"]["last_duration_ms"], 9);
         server.abort();
     }
 }
